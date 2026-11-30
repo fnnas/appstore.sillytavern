@@ -1,0 +1,3 @@
+[manifest]
+desc=SillyTavern 是用於連接本機或雲端大型語言模型的網頁前端，支援角色卡、聊天記錄、世界書與擴充功能。
+changelog=SillyTavern @UPSTREAM_VERSION@ 依登入頁所選語言顯示登入及密碼復原錯誤。

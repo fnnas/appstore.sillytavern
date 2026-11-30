@@ -1,0 +1,3 @@
+[manifest]
+desc=SillyTavern è un’interfaccia web per modelli linguistici locali e in cloud che supporta schede dei personaggi, cronologia delle chat, libri di ambientazione ed estensioni.
+changelog=SillyTavern @UPSTREAM_VERSION@ mostra gli errori di accesso e recupero della password nella lingua scelta nella pagina di accesso.

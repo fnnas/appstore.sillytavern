@@ -1,0 +1,3 @@
+[manifest]
+desc="SillyTavern은 自己 콤퓨터나 클라우드에서 運用되는 言語模型을 利用할수 있게 하는 웨브프로그람입니다. 登場人物카드, 對話記錄, 世界觀資料集 및 擴張機能을 支援합니다."
+changelog="SillyTavern @UPSTREAM_VERSION@에서 登錄加入이나 通過暗號 復舊에 失敗했을 때 朝鮮語 案內文을 表示합니다."

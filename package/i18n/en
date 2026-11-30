@@ -1,0 +1,3 @@
+[manifest]
+desc=SillyTavern is a web interface for local and cloud language models with character cards, chat history, lorebooks, and extensions.
+changelog=SillyTavern @UPSTREAM_VERSION@ displays sign-in and password recovery errors in the language selected on the sign-in page.

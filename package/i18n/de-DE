@@ -1,0 +1,3 @@
+[manifest]
+desc=SillyTavern ist eine Weboberfläche für lokale und cloudbasierte Sprachmodelle mit Charakterkarten, Chatverläufen, Lorebüchern und Erweiterungen.
+changelog=SillyTavern @UPSTREAM_VERSION@ zeigt Fehler bei der Anmeldung und beim Zurücksetzen des Passworts in der auf der Anmeldeseite gewählten Sprache an.

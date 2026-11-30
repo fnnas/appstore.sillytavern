@@ -1,0 +1,169 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+app_dir="${TRIM_APPDEST:?}/sillytavern"
+var_dir="${TRIM_PKGVAR:?}"
+node_bin="${SILLYTAVERN_NODE_BIN:-/var/apps/nodejs_v22/target/bin/node}"
+pid_file="$var_dir/sillytavern.pid"
+socket_file="$TRIM_APPDEST/app.sock"
+read -r boot_id < /proc/sys/kernel/random/boot_id
+
+fail() {
+    printf '%s\n' "$1" >&2
+    if [[ -n "${TRIM_TEMP_LOGFILE:-}" ]]; then
+        printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    return 1
+}
+
+find_storage() {
+    local app_root="/var/apps/${TRIM_APPNAME:-sillytavern}"
+    local share_paths="${TRIM_DATA_SHARE_PATHS:-}"
+    share_dir="${share_paths%%:*}"
+    if [[ -z "$share_dir" ]]; then
+        share_dir="$app_root/shares/sillytavern"
+        if [[ ! -d "$share_dir" ]]; then
+            share_dir="$app_root/share/sillytavern"
+        fi
+    fi
+    [[ -d "$share_dir" ]] || fail "The SillyTavern shared directory is missing. Check the app's resources in App Center."
+    config_file="$share_dir/config.yaml"
+    data_dir="$share_dir/data"
+    log_file="$share_dir/sillytavern.log"
+}
+
+prepare_storage() {
+    [[ -x "$node_bin" ]] || fail "Node.js v22 runtime not found. Install or repair Node.js v22 in App Center."
+    find_storage
+    if [[ ! -e "$config_file" && ! -L "$config_file" ]]; then
+        "$node_bin" "$app_dir/fnos-config.mjs" init "$config_file" ||
+            fail "Could not initialize the SillyTavern configuration. Check the shared directory permissions."
+    fi
+    [[ -f "$config_file" && ! -L "$config_file" && -r "$config_file" ]] ||
+        fail "Could not read the SillyTavern configuration file at $config_file"
+    "$node_bin" "$app_dir/fnos-config.mjs" validate "$config_file" ||
+        fail "SillyTavern configuration is invalid. Check the YAML syntax."
+    [[ ! -L "$data_dir" ]] || fail "The SillyTavern data directory at $data_dir must be a real directory."
+    mkdir -p -m 700 -- "$data_dir" || fail "Could not create the SillyTavern data directory at $data_dir"
+    [[ -w "$data_dir" && -x "$data_dir" ]] || fail "Could not write to the SillyTavern data directory at $data_dir"
+    [[ ! -L "$log_file" && ( ! -e "$log_file" || -f "$log_file" ) ]] ||
+        fail "Another file occupies the SillyTavern log path at $log_file"
+    : >>"$log_file" || fail "Could not write to the SillyTavern log at $log_file"
+}
+
+process_start_time() {
+    local stat_line
+    local -a fields
+    { read -r stat_line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    # Strip the parenthesized comm field, then check state and stat field 22.
+    read -ra fields <<< "${stat_line##*) }"
+    [[ "${fields[0]:-}" != Z && -n "${fields[19]:-}" ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+is_running() {
+    local saved_boot_id saved_start_time current_start_time
+    [[ -f "$pid_file" ]] || return 1
+    read -r pid saved_boot_id saved_start_time < "$pid_file" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$saved_boot_id" == "$boot_id" ]] || return 1
+    current_start_time=$(process_start_time "$pid") || return 1
+    [[ "$current_start_time" == "$saved_start_time" ]]
+}
+
+probe_http() {
+    curl --silent --noproxy '*' --max-time 1 --unix-socket "$socket_file" \
+        --header "X-Trim-Userid: $(id -u)" --header 'X-Trim-Isadmin: true' \
+        --output /dev/null --write-out '%{http_code}' \
+        "http://localhost/app/sillytavern/_fnos_health"
+}
+
+remove_socket() {
+    if [[ -L "$socket_file" || ( -e "$socket_file" && ! -S "$socket_file" ) ]]; then
+        fail "Another file occupies the gateway socket path at $socket_file"
+    elif [[ -S "$socket_file" ]]; then
+        rm -f -- "$socket_file"
+    fi
+}
+
+start() {
+    if is_running; then
+        return 0
+    fi
+    command -v curl >/dev/null || fail "curl is required to check the gateway socket. Install curl and try again."
+    [[ -w "$TRIM_APPDEST" ]] || fail "Could not create the gateway socket. Check the app installation directory permissions."
+    prepare_storage
+
+    local http_status start_time
+    remove_socket
+    rm -f -- "$pid_file"
+    cd -- "$app_dir"
+    unset wizard_sillytavern_password
+    NODE_ENV=production SILLYTAVERN_FNOS_SOCKET="$socket_file" SILLYTAVERN_ENABLEUSERACCOUNTS=true \
+        SILLYTAVERN_SSO_AUTHELIAAUTH=false SILLYTAVERN_SSO_AUTHENTIKAUTH=false nohup "$node_bin" "$app_dir/server.js" \
+        --configPath "$config_file" --dataRoot "$data_dir" \
+        --no-listen --enableIPv4 true --enableIPv6 false --no-whitelist \
+        --no-basicAuthMode --no-ssl --no-disableCsrf --no-browserLaunchEnabled \
+        </dev/null >>"$log_file" 2>&1 9>&- &
+    pid=$!
+    start_time=$(process_start_time "$pid") || fail "SillyTavern failed to start. See the log at $log_file"
+    printf '%s %s %s\n' "$pid" "$boot_id" "$start_time" > "$pid_file" || {
+        kill -TERM "$pid" 2>/dev/null || true
+        fail "Could not record the SillyTavern process in $pid_file"
+    }
+
+    local deadline=$((SECONDS + 120))
+    while (( SECONDS < deadline )) && is_running; do
+        http_status=$(probe_http) || http_status=
+        if [[ "$http_status" == 204 ]] && is_running; then
+            return 0
+        fi
+        sleep 1
+    done
+    stop || true
+    fail "SillyTavern did not become ready through the gateway. See the log at $log_file"
+}
+
+stop() {
+    if is_running; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local deadline=$((SECONDS + 15))
+        while (( SECONDS < deadline )) && is_running; do
+            sleep 1
+        done
+        if is_running; then
+            kill -KILL "$pid" 2>/dev/null || true
+            deadline=$((SECONDS + 3))
+            while (( SECONDS < deadline )) && is_running; do
+                sleep 1
+            done
+            if is_running; then
+                fail "Could not stop SillyTavern. See sillytavern.log in Application Files."
+                return 1
+            fi
+        fi
+    fi
+    rm -f -- "$pid_file"
+    remove_socket
+}
+
+case "${1:-}" in
+    status)
+        is_running || exit 3
+        ;;
+    start|stop|prepare)
+        mkdir -p -- "$var_dir"
+        exec 9>"$var_dir/lifecycle.lock"
+        flock -x 9
+        if [[ "$1" == prepare ]]; then
+            if ! is_running; then
+                prepare_storage
+            fi
+        else
+            "$1"
+        fi
+        ;;
+    *)
+        fail "Usage: $0 {start|stop|status|prepare}"
+        ;;
+esac

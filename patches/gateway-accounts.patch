@@ -1,0 +1,634 @@
+--- a/src/server-main.js
++++ b/src/server-main.js
+@@ -21,7 +21,7 @@
+ // local library imports
+ import './fetch-patch.js';
+ import { serverDirectory } from './server-directory.js';
+-import { gatewayPrefix, listenGateway } from '../fnos-gateway.mjs';
++import { bindGatewaySession, gatewayPrefix, listenGateway } from '../fnos-gateway.mjs';
+ 
+ import { serverEvents, EVENT_NAMES } from './server-events.js';
+ import { loadPlugins } from './plugin-loader.js';
+@@ -105,7 +105,7 @@
+ app.use(helmet({
+     contentSecurityPolicy: false,
+ }));
+-app.use(compression());
++app.use(compression({ threshold: 1024 }));
+ app.use(responseTime());
+ 
+ app.use(bodyParser.json({ limit: '500mb' }));
+@@ -163,6 +163,7 @@
+     secret: getCookieSecret(globalThis.DATA_ROOT),
+ }));
+ 
++if (gatewaySocket) app.use(bindGatewaySession);
+ app.use(setUserDataMiddleware);
+ 
+ // CSRF Protection //
+--- a/src/users.js
++++ b/src/users.js
+@@ -19,7 +19,8 @@
+ import { USER_DIRECTORY_TEMPLATE, DEFAULT_USER, PUBLIC_DIRECTORIES, SETTINGS_FILE, UPLOADS_DIRECTORY } from './constants.js';
+ import { getConfigValue, color, delay, generateTimestamp, invalidateFirefoxCache, isPathUnderParent, setPermissionsSync } from './util.js';
+ import { allowKeysExposure, readSecret, writeSecret, SECRETS_FILE } from './endpoints/secrets.js';
+-import { getContentOfType } from './endpoints/content-manager.js';
++import { checkForNewContent, getContentOfType } from './endpoints/content-manager.js';
++import { gatewayPrefix } from '../fnos-gateway.mjs';
+ import { serverDirectory } from './server-directory.js';
+ import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
+ import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
+@@ -38,7 +39,7 @@
+  * @type {Map<string, UserDirectoryList>}
+  */
+ const DIRECTORIES_CACHE = new Map();
+-const PUBLIC_USER_AVATAR = '/img/default-user.png';
++const PUBLIC_USER_AVATAR = (process.env.SILLYTAVERN_FNOS_SOCKET ? gatewayPrefix : '') + '/img/default-user.png';
+ const COOKIE_SECRET_PATH = 'cookie-secret.txt';
+ 
+ const STORAGE_KEYS = {
+@@ -569,6 +570,59 @@
+     }
+ }
+ 
++const fnosProvisioning = new Map();
++
++/**
++ * Resolves a gateway identity to a local record. Only an explicitly configured
++ * NAS administrator may claim the pre-existing default user.
++ */
++export async function provisionFnosUser(identity) {
++    if (fnosProvisioning.has(identity.uid)) return fnosProvisioning.get(identity.uid);
++    const pending = (async () => {
++        const defaultUser = await storage.getItem(toKey(DEFAULT_USER.handle));
++        const configuredOwner = String(getConfigValue('fnosLegacyOwnerUid', '') ?? '');
++        const bound = defaultUser?.fnosUid === identity.uid;
++        const handle = 'fnos-uid-' + identity.uid;
++        const saved = await storage.getItem(toKey(handle));
++        const claim = !saved && identity.isAdmin && configuredOwner === identity.uid && !defaultUser?.fnosUid;
++        const user = bound || claim ? defaultUser : saved;
++        if ((saved && saved.fnosUid !== identity.uid) || (user && !user.enabled)) {
++            return null;
++        }
++        const profile = {
++            ...DEFAULT_USER,
++            created: Date.now(),
++            ...user,
++            handle: bound || claim ? DEFAULT_USER.handle : handle,
++            name: identity.username || user?.name || handle,
++            fnosUid: identity.uid,
++            admin: identity.isAdmin,
++        };
++        if (!user || !user.fnosUid) {
++            const directories = getUserDirectories(profile.handle);
++            for (const dir of Object.values(directories)) fs.mkdirSync(dir, { recursive: true });
++            // Preserve existing defaults for explicit ownership of a legacy account.
++            if (!user) await checkForNewContent([directories]);
++        }
++        if (!user || user.fnosUid !== profile.fnosUid || user.name !== profile.name || user.admin !== profile.admin) {
++            await storage.setItem(toKey(profile.handle), profile);
++        }
++        return profile;
++    })();
++    fnosProvisioning.set(identity.uid, pending);
++    try {
++        return await pending;
++    } finally {
++        fnosProvisioning.delete(identity.uid);
++    }
++}
++
++/** NAS-managed records accept a password only from their own NAS session. */
++export function canUseFnosPassword(user, identity) {
++    return !identity || (Boolean(user.password) && (!user.fnosUid || user.fnosUid === identity.uid)
++        && (user.handle !== DEFAULT_USER.handle || identity.isAdmin || user.fnosUid === identity.uid));
++}
++
+ /**
+  * Get the cookie secret from the config. If it doesn't exist, generate a new one.
+  * @param {string} dataRoot The root directory for user data
+@@ -753,7 +807,7 @@
+         return false;
+     }
+ 
+-    if (!request.query.noauto) {
++    if (!request.fnosIdentity && !request.query.noauto) {
+         if (await singleUserLogin(request)) {
+             return true;
+         }
+@@ -989,6 +1043,9 @@
+         console.error('User is disabled:', handle);
+         return next();
+     }
++    if (request.fnosIdentity && user.fnosUid && user.fnosUid !== request.fnosIdentity.uid) {
++        return response.sendStatus(403);
++    }
+ 
+     if (Object.hasOwn(request.session, 'version')) {
+         if (request.session.version !== getAccountVersion(user)) {
+@@ -1006,7 +1063,10 @@
+ 
+     const directories = getUserDirectories(handle);
+     request.user = {
+-        profile: user,
++        profile: request.fnosIdentity ? {
++            ...user,
++            admin: request.fnosIdentity.isAdmin && (request.session.fnosLogin === true || user.admin),
++        } : user,
+         directories: directories,
+     };
+ 
+--- a/src/endpoints/users-public.js
++++ b/src/endpoints/users-public.js
+@@ -5,7 +5,7 @@
+ import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
+ import { getIpAddress, retryAfter } from '../express-common.js';
+ import { color, Cache, getConfigValue } from '../util.js';
+-import { KEY_PREFIX, getUserAvatar, toKey, getPasswordHash, getPasswordSalt, getAccountVersion } from '../users.js';
++import { KEY_PREFIX, getUserAvatar, toKey, getPasswordHash, getPasswordSalt, getAccountVersion, canUseFnosPassword, provisionFnosUser } from '../users.js';
+ 
+ const DISCREET_LOGIN = getConfigValue('enableDiscreetLogin', false, 'boolean');
+ const PREFER_REAL_IP_HEADER = getConfigValue('rateLimiting.preferRealIpHeader', false, 'boolean');
+@@ -25,7 +25,28 @@
+     duration: 300,
+ });
+ 
+-router.post('/list', async (_request, response) => {
++router.get('/fnos-identity', (request, response) => {
++    if (!request.fnosIdentity) return response.sendStatus(404);
++    const { username, uid, isAdmin } = request.fnosIdentity;
++    return response.json({ username, uid, isAdmin, language: process.env.TRIM_SYS_LANGUAGE ?? '' });
++});
++
++router.post('/fnos-login', async (request, response, next) => {
++    if (!request.fnosIdentity) return response.sendStatus(404);
++    try {
++        const user = await provisionFnosUser(request.fnosIdentity);
++        if (!user) return response.sendStatus(403);
++        request.session.handle = user.handle;
++        request.session.version = getAccountVersion(user);
++        request.session.fnosLogin = true;
++        request.session.csrfToken = null;
++        return response.json({ handle: user.handle });
++    } catch (error) {
++        return next(error);
++    }
++});
++
++router.post('/list', async (request, response) => {
+     try {
+         if (DISCREET_LOGIN) {
+             return response.sendStatus(204);
+@@ -36,7 +57,7 @@
+ 
+         /** @type {Promise<import('../users.js').UserViewModel>[]} */
+         const viewModelPromises = users
+-            .filter(x => x.enabled)
++            .filter(x => x.enabled && canUseFnosPassword(x, request.fnosIdentity))
+             .map(user => new Promise(async (resolve) => {
+                 getUserAvatar(user.handle).then(avatar =>
+                     resolve({
+@@ -81,7 +102,9 @@
+             return response.status(403).json({ error: 'User is disabled' });
+         }
+ 
+-        if (user.password && user.password !== getPasswordHash(request.body.password, user.salt)) {
++        if (!canUseFnosPassword(user, request.fnosIdentity)
++            || (user.password && (typeof request.body.password !== 'string'
++                || user.password !== getPasswordHash(request.body.password, user.salt)))) {
+             console.warn('Login failed: Incorrect password for', user.handle);
+             return response.status(403).json({ error: 'Incorrect credentials' });
+         }
+@@ -94,6 +117,7 @@
+         await loginLimiter.delete(ip);
+         request.session.handle = user.handle;
+         request.session.version = getAccountVersion(user);
++        request.session.fnosLogin = false;
+         console.info('Login successful:', user.handle, 'from', ip, 'at', new Date().toLocaleString());
+         return response.json({ handle: user.handle });
+     } catch (error) {
+--- a/src/express-common.js
++++ b/src/express-common.js
+@@ -68,6 +68,7 @@
+  * @returns {string} IP address of the client (will include "forwarded" info if includeHeaderIp is true and headers are present)
+  */
+ export function getIpAddress(request, includeHeaderIp) {
++    if (request.fnosIdentity) return 'fnos:' + request.fnosIdentity.uid;
+     const socketIp = getIpFromRequest(request);
+     const forwardedIp = includeHeaderIp && getRealOrForwardedIp(request);
+     return forwardedIp ? `${socketIp} (forwarded: ${forwardedIp})` : socketIp;
+--- a/public/login.html
++++ b/public/login.html
+@@ -42,8 +42,24 @@
+                     <div id="userSelectBlock" class="flex-container flexFlowColumn alignItemsCenter">
+                         <h2 id="logoBlock" class="flex-container">
+                             <img src="img/logo.png" alt="SillyTavern" class="logo">
+-                            <span>Welcome to SillyTavern</span>
++                            <span>SillyTavern</span>
+                         </h2>
++                        <div id="loginLanguageBlock">
++                            <label for="loginLanguageSelect" id="loginLanguageLabel">Language</label>
++                            <select id="loginLanguageSelect" class="text_pole">
++                                <option value="">Follow browser</option>
++                            </select>
++                        </div>
++                        <section id="fnosLoginBlock" hidden aria-label="NAS sign-in">
++                            <p id="fnosIdentity" aria-live="polite">
++                                <span id="fnosIdentityAvatar" aria-hidden="true"></span>
++                                <span id="fnosIdentityDetails">
++                                    <span id="fnosIdentityName"></span>
++                                    <span id="fnosIdentityMeta"></span>
++                                </span>
++                            </p>
++                            <button type="button" id="fnosLoginButton">Sign in with current NAS account</button>
++                        </section>
+                         <h3 id="normalLoginPrompt">
+                             Select an Account
+                         </h3>
+@@ -75,7 +91,7 @@
+                                 </div>
+                             </div>
+                         </div>
+-                        <div class="neutral_warning" id="errorMessage">
++                        <div class="neutral_warning" id="errorMessage" role="alert">
+                         </div>
+                     </div>
+                 </div>
+--- a/public/scripts/login.js
++++ b/public/scripts/login.js
+@@ -1,10 +1,13 @@
+ import { initAccessibility } from './a11y.js';
++import { getNasLoginError, getNasLoginLanguage, nasLoginCopy } from './nas-login-i18n.js';
+ 
+ /**
+  * CRSF token for requests.
+  */
+ let csrfToken = '';
+ let discreetLogin = false;
++let loginCopy = nasLoginCopy.en;
++const LOGIN_LANGUAGE_STORAGE_KEY = 'sillytavern.fnos.loginLanguage';
+ 
+ /**
+  * Gets a CSRF token from the server.
+@@ -30,8 +33,7 @@
+     });
+ 
+     if (!response.ok) {
+-        const errorData = await response.json();
+-        return displayError(errorData.error || 'An error occurred');
++        return displayResponseError(response);
+     }
+ 
+     if (response.status === 204) {
+@@ -60,8 +62,7 @@
+     });
+ 
+     if (!response.ok) {
+-        const errorData = await response.json();
+-        return displayError(errorData.error || 'An error occurred');
++        return displayResponseError(response);
+     }
+ 
+     showRecoveryBlock();
+@@ -91,8 +92,7 @@
+     });
+ 
+     if (!response.ok) {
+-        const errorData = await response.json();
+-        return displayError(errorData.error || 'An error occurred');
++        return displayResponseError(response);
+     }
+ 
+     console.log(`Successfully recovered password for ${handle}!`);
+@@ -122,8 +122,7 @@
+         });
+ 
+         if (!response.ok) {
+-            const errorData = await response.json();
+-            return displayError(errorData.error || 'An error occurred');
++            return displayResponseError(response);
+         }
+ 
+         const data = await response.json();
+@@ -134,7 +133,7 @@
+         }
+     } catch (error) {
+         console.error('Error logging in:', error);
+-        displayError(String(error));
++        displayLoginError(String(error));
+     }
+ }
+ 
+@@ -157,13 +156,13 @@
+     });
+ 
+     $('#recoverPassword').off('click').on('click', async () => {
+-        await sendRecoveryPart1(user.handle);
++        await sendRecoveryPart1(user.handle).catch(reportLoginRequestFailure);
+     });
+ 
+     $('#sendRecovery').off('click').on('click', async () => {
+         const code = String($('#recoveryCode').val());
+         const newPassword = String($('#newPassword').val());
+-        await sendRecoveryPart2(user.handle, code, newPassword);
++        await sendRecoveryPart2(user.handle, code, newPassword).catch(reportLoginRequestFailure);
+     });
+ 
+     displayError('');
+@@ -175,6 +174,21 @@
+  */
+ function displayError(message) {
+     $('#errorMessage').text(message);
++}
++
++function displayLoginError(message) {
++    displayError(getNasLoginError(document.documentElement.lang, message));
++}
++
++async function displayResponseError(response) {
++    const data = await response.json().catch(() => null);
++    const message = typeof data?.error === 'string' ? data.error : undefined;
++    displayLoginError(message);
++}
++
++function reportLoginRequestFailure(error) {
++    console.error('Login request failed:', error);
++    displayLoginError();
+ }
+ 
+ /**
+@@ -189,8 +203,8 @@
+     // noauto parameter (if present)
+     currentUrl.searchParams.delete('noauto');
+ 
+-    // Set the pathname to root and keep the updated query string
+-    currentUrl.pathname = '/';
++    // Return to the application root and keep the updated query string.
++    currentUrl.pathname = new URL(document.baseURI).pathname;
+ 
+     // Redirect to the new URL
+     window.location.href = currentUrl.toString();
+@@ -255,29 +269,129 @@
+ 
+     $('#recoverPassword').off('click').on('click', async () => {
+         const handle = String($('#userHandle').val());
+-        await sendRecoveryPart1(handle);
++        await sendRecoveryPart1(handle).catch(reportLoginRequestFailure);
+     });
+ 
+     $('#sendRecovery').off('click').on('click', async () => {
+         const handle = String($('#userHandle').val());
+         const code = String($('#recoveryCode').val());
+         const newPassword = String($('#newPassword').val());
+-        await sendRecoveryPart2(handle, code, newPassword);
+-    });
++        await sendRecoveryPart2(handle, code, newPassword).catch(reportLoginRequestFailure);
++    });
++}
++
++async function configureFnosLogin() {
++    let identity;
++    try {
++        const response = await fetch('/api/users/fnos-identity', { cache: 'no-store' });
++        if (!response.ok) return null;
++        identity = await response.json();
++    } catch {
++        return null;
++    }
++    document.body.classList.add('fnos-login');
++    $('#fnosLoginBlock').prop('hidden', false);
++    $('#fnosLoginButton').on('click', async function () {
++        this.disabled = true;
++        try {
++            const result = await fetch('/api/users/fnos-login', {
++                method: 'POST',
++                headers: { 'X-CSRF-Token': csrfToken },
++            });
++            if (!result.ok) return displayError(loginCopy.error);
++            redirectToHome();
++        } catch {
++            displayError(loginCopy.error);
++        } finally {
++            this.disabled = false;
++        }
++    });
++    return identity;
++}
++
++function applyLoginLanguage(language, identity) {
++    loginCopy = nasLoginCopy[language];
++    document.documentElement.lang = language;
++    $('#loginLanguageLabel').text(loginCopy.language);
++    $('#loginLanguageSelect option[value=""]').text(loginCopy.browserDefault);
++    $('#normalLoginPrompt').text(loginCopy.selectAccount);
++    $('#discreetLoginPrompt').text(loginCopy.passwordHeading);
++    $('#userHandle').attr({ placeholder: loginCopy.handle, 'aria-label': loginCopy.handle });
++    $('#userPassword').attr({ placeholder: loginCopy.password, 'aria-label': loginCopy.password });
++    $('#loginButton').text(loginCopy.login);
++    $('#recoverPassword').text(loginCopy.recover);
++    $('#recoveryCode').attr({ placeholder: loginCopy.code, 'aria-label': loginCopy.code });
++    $('#newPassword').attr({ placeholder: loginCopy.newPassword, 'aria-label': loginCopy.newPassword });
++    $('#sendRecovery').text(loginCopy.send);
++    $('#cancelRecovery').text(loginCopy.cancel);
++    $('#recoverMessage').text(loginCopy.recoveryNotice);
++
++    if (identity) {
++        const role = identity.isAdmin ? loginCopy.admin : loginCopy.user;
++        const name = String(identity.username || identity.uid).trim() || String(identity.uid);
++        $('#fnosIdentityAvatar').text((Array.from(name)[0] ?? '').toUpperCase());
++        $('#fnosIdentityName').text(name);
++        $('#fnosIdentityMeta').text(['UID ' + identity.uid, role].join(' · '));
++        $('#fnosLoginBlock').attr('aria-label', loginCopy.label);
++        $('#fnosLoginButton').text(loginCopy.signIn);
++    }
+ }
+ 
+ (async function () {
+     initAccessibility();
+ 
+-    csrfToken = await getCsrfToken();
+-    const userList = await getUserList();
+-
+-    if (discreetLogin) {
+-        configureDiscreetLogin();
+-    } else {
+-        configureNormalLogin(userList);
+-    }
+-    document.getElementById('shadow_popup').style.opacity = '';
++    let identity = null;
++    const languageSelect = document.getElementById('loginLanguageSelect');
++    for (const [language, copy] of Object.entries(nasLoginCopy)) {
++        const option = new Option(copy.name, language);
++        option.lang = language;
++        languageSelect.add(option);
++    }
++    try {
++        const savedLanguage = localStorage.getItem(LOGIN_LANGUAGE_STORAGE_KEY);
++        if (Object.hasOwn(nasLoginCopy, savedLanguage)) languageSelect.value = savedLanguage;
++    } catch {
++        // Browser storage can be unavailable while the selector still works.
++    }
++
++    function renderLanguage() {
++        const preferences = navigator.languages?.length ? navigator.languages : [navigator.language];
++        applyLoginLanguage(languageSelect.value || getNasLoginLanguage(preferences), identity);
++    }
++
++    languageSelect.addEventListener('change', () => {
++        try {
++            if (languageSelect.value) localStorage.setItem(LOGIN_LANGUAGE_STORAGE_KEY, languageSelect.value);
++            else localStorage.removeItem(LOGIN_LANGUAGE_STORAGE_KEY);
++        } catch {
++            // Keep the selection for this page even if it cannot be saved.
++        }
++        displayError('');
++        renderLanguage();
++    });
++    window.addEventListener('languagechange', renderLanguage);
++    renderLanguage();
++
++    try {
++        csrfToken = await getCsrfToken();
++        identity = await configureFnosLogin();
++        renderLanguage();
++        const userList = await getUserList();
++
++        if (discreetLogin) {
++            configureDiscreetLogin();
++        } else {
++            configureNormalLogin(userList ?? []);
++        }
++        if (identity && !discreetLogin && !userList?.length) {
++            $('#normalLoginPrompt, #userListBlock').hide();
++        }
++    } catch (error) {
++        $('#normalLoginPrompt, #discreetLoginPrompt, #userListBlock').hide();
++        reportLoginRequestFailure(error);
++    } finally {
++        document.getElementById('shadow_popup').style.opacity = '';
++    }
+     $('#cancelRecovery').on('click', onCancelRecoveryClick);
+     $(document).on('keydown', (evt) => {
+         if (evt.key === 'Enter' && document.activeElement.tagName === 'INPUT') {
+--- a/public/css/login.css
++++ b/public/css/login.css
+@@ -48,3 +48,119 @@
+ body.login #passwordRecoveryBlock {
+     margin: 2px;
+ }
++
++
++body.login.fnos-login #userSelectBlock {
++    gap: 12px;
++    padding: 12px 0;
++}
++
++body.login #loginLanguageBlock {
++    display: flex;
++    flex-wrap: wrap;
++    align-items: center;
++    justify-content: flex-end;
++    gap: 6px 8px;
++    width: 100%;
++    margin-top: 8px;
++}
++
++body.login #loginLanguageSelect {
++    width: auto;
++    max-width: 100%;
++    min-height: 36px;
++    margin: 0;
++}
++
++body.login #fnosLoginBlock:not([hidden]) {
++    box-sizing: border-box;
++    width: 100%;
++    min-width: 0;
++    display: flex;
++    flex-direction: column;
++    gap: 12px;
++}
++
++body.login #fnosIdentity {
++    box-sizing: border-box;
++    display: flex;
++    align-items: center;
++    justify-content: center;
++    gap: 12px;
++    min-width: 0;
++    min-height: 70px;
++    margin: 0;
++    padding: 12px 14px;
++    background: color-mix(in srgb, var(--SmartThemeBodyColor) 9%, transparent);
++    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 22%, transparent);
++    border-radius: 12px;
++}
++
++body.login #fnosIdentityAvatar {
++    display: grid;
++    place-items: center;
++    flex: 0 0 40px;
++    height: 40px;
++    border-radius: 50%;
++    background: #355eaa;
++    color: #fff;
++    font-weight: 700;
++    line-height: 1;
++}
++
++body.login #fnosIdentityDetails {
++    display: flex;
++    flex-direction: column;
++    gap: 3px;
++    min-width: 0;
++    text-align: start;
++    overflow-wrap: anywhere;
++    line-height: 1.35;
++}
++
++body.login #fnosIdentityName {
++    font-weight: 700;
++}
++
++body.login #fnosIdentityMeta {
++    font-size: 0.85em;
++}
++
++body.login #fnosLoginButton {
++    box-sizing: border-box;
++    width: 100%;
++    min-height: 48px;
++    margin: 0;
++    padding: 10px 14px;
++    border: 0;
++    border-radius: 10px;
++    background: #095bd3;
++    color: #fff;
++    font: inherit;
++    font-weight: 700;
++    line-height: 1.35;
++    white-space: normal;
++    cursor: pointer;
++}
++
++body.login #fnosLoginButton:hover:not(:disabled) {
++    background: #084db4;
++}
++
++body.login #fnosLoginButton:active:not(:disabled) {
++    background: #10449e;
++}
++
++body.login #fnosLoginButton:disabled {
++    background: #3b567c;
++    cursor: wait;
++}
++
++body.login #fnosLoginButton:focus-visible {
++    outline: 2px solid var(--SmartThemeBodyColor);
++    outline-offset: 2px;
++}
++
++body.login.fnos-login :is(#normalLoginPrompt, #discreetLoginPrompt) {
++    margin: 0;
++}

@@ -1,0 +1,3 @@
+[manifest]
+desc=SillyTavern est une interface web pour les modèles de langage locaux et dans le cloud. Elle prend en charge les fiches de personnages, l’historique des conversations, les livres d’univers et les extensions.
+changelog=SillyTavern @UPSTREAM_VERSION@ affiche les erreurs de connexion et de réinitialisation du mot de passe dans la langue sélectionnée sur la page de connexion.

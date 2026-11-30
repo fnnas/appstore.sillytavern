@@ -1,0 +1,60 @@
+--- a/src/constants.js
++++ b/src/constants.js
+@@ -1,7 +1,14 @@
++import path from 'node:path';
++
+ export const PUBLIC_DIRECTORIES = {
+     images: 'public/img/',
+-    backups: 'backups/',
++    // server.js sets DATA_ROOT after its static imports have been evaluated.
++    get backups() {
++        return path.join(globalThis.DATA_ROOT, '_migration_backups');
++    },
+     sounds: 'public/sounds',
+     extensions: 'public/scripts/extensions',
+-    globalExtensions: 'public/scripts/extensions/third-party',
++    get globalExtensions() {
++        return path.join(globalThis.DATA_ROOT, '_global_extensions');
++    },
+ };
+--- a/src/server-main.js
++++ b/src/server-main.js
+@@ -309,7 +309,7 @@
+     await settingsInit();
+     await statsInit();
+ 
+-    const pluginsDirectory = path.join(serverDirectory, 'plugins');
++    const pluginsDirectory = path.join(cliArgs.dataRoot, '_server_plugins');
+     const cleanupPlugins = await loadPlugins(app, pluginsDirectory);
+     const consoleTitle = process.title;
+ 
+--- a/src/users.js
++++ b/src/users.js
+@@ -379,7 +379,7 @@
+     ];
+ 
+     const currentDate = new Date().toISOString().split('T')[0];
+-    const backupDirectory = path.join(process.cwd(), PUBLIC_DIRECTORIES.backups, '_migration', currentDate);
++    const backupDirectory = path.resolve(PUBLIC_DIRECTORIES.backups, '_migration', currentDate);
+ 
+     if (!fs.existsSync(backupDirectory)) {
+         fs.mkdirSync(backupDirectory, { recursive: true });
+--- a/webpack.config.js
++++ b/webpack.config.js
+@@ -2,7 +2,6 @@
+ import path from 'node:path';
+ import fs from 'node:fs';
+ import crypto from 'node:crypto';
+-import isDocker from 'is-docker';
+ import webpack from 'webpack';
+ import { serverDirectory } from './src/server-directory.js';
+ import { getVersion, color } from './src/util.js';
+@@ -62,7 +61,7 @@
+  * */
+ export default function getPublicLibConfig({ forceDist = false, pruneCache = false } = {}) {
+     function getWebpackRoot() {
+-        if (forceDist || isDocker()) {
++        if (forceDist) {
+             return path.resolve(process.cwd(), 'dist', '_webpack');
+         }
+ 

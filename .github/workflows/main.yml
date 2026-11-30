@@ -1,0 +1,193 @@
+name: Build SillyTavern for fnOS
+run-name: SillyTavern package from ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      make_release:
+        description: Create a GitHub prerelease and upload the FPK
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sillytavern-package-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      package_version: ${{ steps.versions.outputs.package_version }}
+      package_filename: ${{ steps.versions.outputs.package_filename }}
+    env:
+      npm_config_cache: ${{ github.workspace }}/tmp/npm-cache
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Read package versions
+        id: versions
+        run: |
+          source versions.env
+          {
+            printf 'source_sha256=%s\n' "$source_sha256"
+            printf 'source_filename=SillyTavern-%s.tar.gz\n' "$target_version"
+            printf 'source_cache_filename=SillyTavern-%s-%s.tar.gz\n' "$target_version" "$source_sha256"
+            printf 'package_version=%s\n' "$this_pack_manifest_version"
+            printf 'package_filename=appstore.sillytavern.%s.all.fpk\n' "$this_pack_manifest_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Find cached upstream source archive
+        id: find_source
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_CACHE_FILENAME: ${{ steps.versions.outputs.source_cache_filename }}
+          SOURCE_SHA256: ${{ steps.versions.outputs.source_sha256 }}
+        run: |
+          artifact=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name="$SOURCE_CACHE_FILENAME" -F per_page=100 |
+            jq -r --arg digest "sha256:$SOURCE_SHA256" '
+              .artifacts
+              | map(select(.expired == false and .digest == $digest and .workflow_run.id != null))
+              | max_by(.created_at)
+              | select(. != null)
+              | [.id, .workflow_run.id]
+              | @tsv
+            ')
+          if [[ -n "$artifact" ]]; then
+            read -r artifact_id run_id <<< "$artifact"
+            printf 'artifact_id=%s\nrun_id=%s\n' "$artifact_id" "$run_id" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download cached upstream source archive
+        id: download_source
+        if: ${{ steps.find_source.outputs.artifact_id != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.find_source.outputs.artifact_id }}
+          run-id: ${{ steps.find_source.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: tmp/source-cache
+          skip-decompress: true
+
+      - name: Verify and reuse cached source archive
+        id: reuse_source
+        if: ${{ steps.download_source.outcome == 'success' }}
+        env:
+          SOURCE_CACHE_FILENAME: ${{ steps.versions.outputs.source_cache_filename }}
+          SOURCE_FILENAME: ${{ steps.versions.outputs.source_filename }}
+          SOURCE_SHA256: ${{ steps.versions.outputs.source_sha256 }}
+        run: |
+          archive="tmp/source-cache/$SOURCE_CACHE_FILENAME"
+          if printf '%s  %s\n' "$SOURCE_SHA256" "$archive" | sha256sum --check --status; then
+            mkdir -p tmp/downloads
+            mv -- "$archive" "tmp/downloads/$SOURCE_FILENAME"
+            echo 'restored=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache npm downloads
+        uses: actions/cache@v4
+        with:
+          path: tmp/npm-cache/_cacache
+          key: sillytavern-npm-${{ runner.os }}-${{ runner.arch }}-node22-${{ steps.versions.outputs.source_sha256 }}
+
+      - name: Build FPK
+        run: bash scripts/build.sh
+
+      - name: Stage verified upstream archive for caching
+        if: ${{ steps.reuse_source.outputs.restored != 'true' }}
+        env:
+          SOURCE_CACHE_FILENAME: ${{ steps.versions.outputs.source_cache_filename }}
+          SOURCE_FILENAME: ${{ steps.versions.outputs.source_filename }}
+        run: |
+          mkdir -p tmp/source-cache
+          ln -f -- "tmp/downloads/$SOURCE_FILENAME" "tmp/source-cache/$SOURCE_CACHE_FILENAME"
+
+      - name: Upload upstream archive as a raw file
+        if: ${{ steps.reuse_source.outputs.restored != 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          path: tmp/source-cache/${{ steps.versions.outputs.source_cache_filename }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload FPK and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: sillytavern-fnos
+          path: |
+            dist/${{ steps.versions.outputs.package_filename }}
+            dist/${{ steps.versions.outputs.package_filename }}.sha256
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: ${{ inputs.make_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the release commit and history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate release notes from commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_VERSION: ${{ needs.package.outputs.package_version }}
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .published_at != null) | [.published_at, .tag_name] | @tsv' |
+            sort -r | cut -f2)
+          range="$GITHUB_SHA"
+          while IFS= read -r tag; do
+            [[ -n "$tag" && "$tag" != "$PACKAGE_VERSION" ]] || continue
+            base=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || continue
+            if git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
+              range="$base..$GITHUB_SHA"
+              break
+            fi
+          done <<< "$tags"
+          git log --reverse --topo-order --format='## %s%n%+b' "$range" \
+            > "$RUNNER_TEMP/sillytavern-release-notes.md"
+
+      - name: Download FPK and checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: sillytavern-fnos
+          path: dist
+
+      - name: Create prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PACKAGE_VERSION: ${{ needs.package.outputs.package_version }}
+          PACKAGE_FILENAME: ${{ needs.package.outputs.package_filename }}
+        run: |
+          sha256sum --check "$PACKAGE_FILENAME.sha256"
+          gh release create "$PACKAGE_VERSION" "$PACKAGE_FILENAME" "$PACKAGE_FILENAME.sha256" \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "SillyTavern ${PACKAGE_VERSION}" \
+            --notes-file "$RUNNER_TEMP/sillytavern-release-notes.md"

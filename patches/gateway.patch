@@ -1,0 +1,43 @@
+--- a/src/server-main.js
++++ b/src/server-main.js
+@@ -21,6 +21,7 @@
+ // local library imports
+ import './fetch-patch.js';
+ import { serverDirectory } from './server-directory.js';
++import { gatewayPrefix, listenGateway } from '../fnos-gateway.mjs';
+ 
+ import { serverEvents, EVENT_NAMES } from './server-events.js';
+ import { loadPlugins } from './plugin-loader.js';
+@@ -90,6 +91,7 @@
+ 
+ /** @type {import('./command-line.js').CommandLineArguments} */
+ const cliArgs = globalThis.COMMAND_LINE_ARGS;
++const gatewaySocket = process.env.SILLYTAVERN_FNOS_SOCKET;
+ 
+ if (!cliArgs.enableIPv6 && !cliArgs.enableIPv4) {
+     console.error('error: You can\'t disable all internet protocols: at least IPv6 or IPv4 must be enabled.');
+@@ -156,6 +158,7 @@
+ app.use(cookieSession({
+-    name: getCookieSessionName(),
++    name: gatewaySocket ? 'sillytavern-fnos-session' : getCookieSessionName(),
+     sameSite: 'lax',
++    path: gatewaySocket ? gatewayPrefix + '/' : '/',
+     httpOnly: true,
+     maxAge: getSessionCookieAge(),
+     secret: getCookieSecret(globalThis.DATA_ROOT),
+@@ -486,5 +489,13 @@
+     .then(verifySecuritySettings)
+     .then(preSetupTasks)
+     .then(apply404Middleware)
+-    .then(() => new ServerStartup(app, cliArgs).start())
+-    .then(postSetupTasks);
++    .then(async () => {
++        if (gatewaySocket) {
++            await listenGateway(app, gatewaySocket);
++            console.log('SillyTavern gateway route:', gatewayPrefix + '/');
++            setupLogLevel();
++            serverEvents.emit(EVENT_NAMES.SERVER_STARTED, { url: gatewayPrefix + '/' });
++        } else {
++            await postSetupTasks(await new ServerStartup(app, cliArgs).start());
++        }
++    });

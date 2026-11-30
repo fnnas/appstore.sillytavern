@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "sillytavern.main": {
+      "title": "SillyTavern",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "",
+      "gatewayPrefix": "/app/sillytavern",
+      "gatewaySocket": "app.sock",
+      "url": "/app/sillytavern/",
+      "allUsers": true,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}

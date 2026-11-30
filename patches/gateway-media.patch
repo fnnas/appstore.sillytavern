@@ -1,0 +1,136 @@
+--- a/public/scripts/chats.js
++++ b/public/scripts/chats.js
+@@ -1,5 +1,6 @@
+ // Move chat functions here from script.js (eventually)
+ 
++import { appMediaUrl } from './fnos-path.js';
+ import { Popper, css, DOMPurify } from '../lib.js';
+ import {
+     addCopyToCodeBlocks,
+@@ -302,7 +303,7 @@
+  */
+ export async function getFileAttachment(url) {
+     try {
+-        const result = await fetch(url, {
++        const result = await fetch(appMediaUrl(url), {
+             method: 'GET',
+             cache: 'force-cache',
+             headers: getRequestHeaders(),
+@@ -907,14 +908,14 @@
+     function getMediaElement() {
+         function getImageElement() {
+             const img = document.createElement('img');
+-            img.src = mediaAttachment.url;
++            img.src = appMediaUrl(mediaAttachment.url);
+             img.classList.add('img_enlarged');
+             return img;
+         }
+ 
+         function getVideoElement() {
+             const video = document.createElement('video');
+-            video.src = mediaAttachment.url;
++            video.src = appMediaUrl(mediaAttachment.url);
+             video.classList.add('img_enlarged');
+             video.controls = true;
+             video.autoplay = true;
+--- a/public/scripts/utils.js
++++ b/public/scripts/utils.js
+@@ -1,3 +1,4 @@
++import { appMediaUrl } from './fnos-path.js';
+ import {
+     moment,
+     DOMPurify,
+@@ -1816,7 +1817,7 @@
+                 url = '/characters/' + trimmed;
+             }
+ 
+-            const response = await fetch(url);
++            const response = await fetch(appMediaUrl(url));
+             if (!response.ok) {
+                 throw new Error(`File not found or inaccessible: ${response.status}`);
+             }
+--- a/public/scripts/data-maid.js
++++ b/public/scripts/data-maid.js
+@@ -3,6 +3,7 @@
+ import { t } from './i18n.js';
+ import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
+ import { renderTemplateAsync } from './templates.js';
++import { appMediaUrl } from './fnos-path.js';
+ import { humanFileSize, timestampToMoment } from './utils.js';
+ 
+ /**
+@@ -298,7 +299,7 @@
+         }
+         const url = this.getViewUrl(hash);
+         const a = document.createElement('a');
+-        a.href = url;
++        a.href = appMediaUrl(url);
+         a.download = item?.name || hash;
+         document.body.appendChild(a);
+         a.click();
+@@ -359,7 +360,7 @@
+         if (mediaElement instanceof HTMLVideoElement) {
+             mediaElement.controls = true;
+         }
+-        mediaElement.src = url;
++        mediaElement.src = appMediaUrl(url);
+         mediaElement.classList.add('dataMaidImageView');
+         return mediaElement;
+     }
+@@ -371,7 +372,7 @@
+      * @private
+      */
+     async getTextViewElement(url) {
+-        const response = await fetch(url);
++        const response = await fetch(appMediaUrl(url));
+         const text = await response.text();
+         const element = document.createElement('textarea');
+         element.classList.add('dataMaidTextView');
+--- a/public/scripts/extensions/gallery/index.js
++++ b/public/scripts/extensions/gallery/index.js
+@@ -1,3 +1,4 @@
++import { appMediaUrl } from '../../fnos-path.js';
+ import {
+     eventSource,
+     this_chid,
+@@ -641,7 +642,7 @@
+     const mediaElement = isVideo(url)
+         ? document.createElement('video')
+         : document.createElement('img');
+-    mediaElement.src = url;
++    mediaElement.src = appMediaUrl(url);
+     if (mediaElement instanceof HTMLVideoElement) {
+         mediaElement.controls = true;
+         mediaElement.autoplay = true;
+--- a/public/scripts/extensions/expressions/index.js
++++ b/public/scripts/extensions/expressions/index.js
+@@ -1,3 +1,4 @@
++import { appMediaUrl } from '../../fnos-path.js';
+ import { Fuse } from '../../../lib.js';
+ 
+ import { characters, eventSource, event_types, generateQuietPrompt, generateRaw, getRequestHeaders, online_status, saveSettingsDebounced, substituteParams, substituteParamsExtended, system_message_types, this_chid } from '../../../script.js';
+@@ -1272,7 +1273,7 @@
+         expression: sprite.label,
+         fileName: fileName,
+         title: fileNameWithoutExtension,
+-        imageSrc: sprite.path,
++        imageSrc: appMediaUrl(sprite.path),
+         type: 'success',
+         isCustom: extension_settings.expressions.custom?.includes(sprite.label),
+     };
+--- a/public/scripts/backgrounds.js
++++ b/public/scripts/backgrounds.js
+@@ -1,3 +1,4 @@
++import { appMediaUrl } from './fnos-path.js';
+ import { Fuse, localforage } from '../lib.js';
+ import { characters, chat_metadata, eventSource, event_types, generateQuietPrompt, getCurrentChatId, getRequestHeaders, getThumbnailUrl, saveMetadata, saveSettingsDebounced, this_chid } from '../script.js';
+ import { openThirdPartyExtensionMenu, saveMetadataDebounced } from './extensions.js';
+@@ -1405,7 +1406,7 @@
+ }
+ 
+ function generateUrlParameter(bg, isCustom) {
+-    return isCustom ? `url("${encodeURI(bg)}")` : `url("${getBackgroundPath(bg)}")`;
++    return isCustom ? `url("${encodeURI(appMediaUrl(bg))}")` : `url("${getBackgroundPath(bg)}")`;
+ }
+ 
+ function isAnimatedBackgroundExtension(fileName) {
