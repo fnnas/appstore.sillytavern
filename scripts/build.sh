@@ -42,13 +42,22 @@ patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/persis
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway.patch"
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-media.patch"
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-accounts.patch"
+patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-import.patch"
 node "$repo_dir/scripts/check-login-locales.mjs" "$upstream/src/endpoints/users-public.js"
 
 cp -a -- "$repo_dir/package/." "$stage/"
 cp -a -- "$upstream"/{default,public,src,LICENSE,package.json,package-lock.json,.npmrc,server.js,webpack.config.js} "$app_dir/"
 cp -- "$repo_dir/app/"*.mjs "$app_dir/"
 cp -a -- "$repo_dir/app/tools" "$app_dir/"
-cp -- "$repo_dir/app/public/"{fnos-path.js,nas-login-i18n.js} "$app_dir/public/scripts/"
+cp -- "$repo_dir/app/public/"*.js "$app_dir/public/scripts/"
+
+# Pin the official SDK package. The browser loads it from the application, not a CDN.
+curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 \
+    --output "$build_dir/trim-web-app.tgz" \
+    'https://registry.npmjs.org/@trimjs/web-app/-/web-app-0.7.0.tgz'
+printf '%s  %s\n' 'fbb0704664e9a5d23887183fb2132606e4fcd445b55d689840f2bb015fedb86a' \
+    "$build_dir/trim-web-app.tgz" | sha256sum --check --status
+tar -xOzf "$build_dir/trim-web-app.tgz" package/dist/index.js > "$app_dir/public/lib/trim-web-app.js"
 cp -- "$repo_dir/app/ui/config" "$runtime/ui/"
 cp -- "$stage/ICON.PNG" "$runtime/ui/images/icon_64.png"
 cp -- "$stage/ICON_256.PNG" "$runtime/ui/images/icon_256.png"

@@ -13,9 +13,11 @@ import {
     statfsSync,
     unlinkSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stdin, stdout } from 'node:process';
+import { dataMarkers, migrationDirectories } from './migration-layout.mjs';
 
 const [destinationPath, owner, group] = process.argv.slice(2);
 const uid = Number(owner);
@@ -56,14 +58,14 @@ function planTree(source, destination, plan) {
     }
     if (!existing) plan.set(destination, { source, info });
     if (info.isDirectory()) {
-        for (const entry of readdirSync(source)) {
+        for (const entry of readdirSync(source).sort()) {
             planTree(join(source, entry), join(destination, entry), plan);
         }
     }
 }
 
 function isDataDirectory(path) {
-    return ['_storage', 'default-user'].some(name => lstatSync(join(path, name), { throwIfNoEntry: false })?.isDirectory());
+    return dataMarkers.some(name => lstatSync(join(path, name), { throwIfNoEntry: false })?.isDirectory());
 }
 
 function detectDirectories(sourceRoots, relativePaths, matches) {
@@ -82,18 +84,16 @@ function detectDirectories(sourceRoots, relativePaths, matches) {
 function findMatches(input, destination) {
     const root = resolveSource(input, destination);
     const roots = new Set([resolve(input), root]);
-    const dataCandidates = detectDirectories(roots, ['', 'data'], isDataDirectory);
+    const dataCandidates = detectDirectories(roots, migrationDirectories[0].paths, isDataDirectory);
     if (dataCandidates.includes(root)) {
         roots.add(dirname(resolve(input)));
         roots.add(dirname(root));
     }
     const hasFiles = path => readdirSync(path).length > 0;
-    const matches = [
-        { label: 'Data', candidates: dataCandidates, target: destination, required: true },
-        { label: 'Global extensions', candidates: detectDirectories(roots, ['public/scripts/extensions/third-party', 'extensions'], hasFiles),
-            target: join(destination, '_global_extensions') },
-        { label: 'Server plugins', candidates: detectDirectories(roots, ['plugins'], hasFiles), target: join(destination, '_server_plugins') },
-    ];
+    const matches = migrationDirectories.map(({ label, paths, target }, index) => ({
+        label, target: join(destination, target), required: index === 0,
+        candidates: index === 0 ? dataCandidates : detectDirectories(roots, paths, hasFiles),
+    }));
     for (const match of matches) {
         if (match.candidates.length === 1) match.source = match.candidates[0];
         else if (match.candidates.length === 0 && !match.required) match.source = '';
@@ -106,14 +106,27 @@ function prepareCopy(matches, destination) {
     if (matches.some(match => match.source === undefined)) {
         throw new Error('Choose a source for each unresolved item. Use - to skip an optional directory.');
     }
+    for (const { source } of matches) {
+        if (source && resolveSource(source, destination) !== source) {
+            throw new Error(`The source path changed at ${source}. Select its current directory before copying.`);
+        }
+    }
     const plan = new Map();
-    for (const entry of readdirSync(data.source)) planTree(join(data.source, entry), join(destination, entry), plan);
+    const dataInfo = lstatSync(data.source, { bigint: true });
+    for (const entry of readdirSync(data.source).sort()) planTree(join(data.source, entry), join(destination, entry), plan);
     for (const { source, target } of extras) {
         if (source && source !== plan.get(target)?.source) planTree(source, target, plan);
     }
     let fileCount = 0;
     let bytes = 0n;
-    for (const { info } of plan.values()) {
+    const signature = createHash('sha256');
+    const record = (source, target, info) => {
+        const attributes = [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].map(String);
+        signature.update(JSON.stringify([source, target, attributes]));
+    };
+    record(data.source, destination, dataInfo);
+    for (const [target, { source, info }] of plan) {
+        record(source, target, info);
         if (info.isFile()) {
             fileCount++;
             bytes += info.size;
@@ -123,8 +136,7 @@ function prepareCopy(matches, destination) {
     if (bytes > space.bavail * space.bsize) {
         throw new Error(`Insufficient space at ${destination}. Free space on the target volume, then retry.`);
     }
-    console.log(`Files to copy: ${fileCount} (${bytes} bytes)`);
-    return plan;
+    return { plan, signature: signature.digest('hex'), fileCount, bytes };
 }
 
 function copyPlan(plan) {
@@ -192,17 +204,29 @@ async function main() {
                 }
             }
 
-            let plan;
+            let preview;
             try {
-                plan = prepareCopy(matches, destination);
+                preview = prepareCopy(matches, destination);
+                console.log(`Files to copy: ${preview.fileCount} (${preview.bytes} bytes)`);
             } catch (error) {
                 console.error(error.message);
             }
 
-            const choice = await ask(plan ? 'Enter to copy, 1-3 to change a path, or q to quit: ' : 'Choose 1-3 to change a path, or q to quit: ');
-            if (!choice && plan) {
+            const choice = await ask(preview ? 'Enter to copy, 1-3 to change a path, or q to quit: ' : 'Choose 1-3 to change a path, or q to quit: ');
+            if (!choice && preview) {
                 checkDestination(destination);
-                copyPlan(plan);
+                let confirmed;
+                try {
+                    confirmed = prepareCopy(matches, destination);
+                } catch (error) {
+                    console.error(error.message);
+                    continue;
+                }
+                if (confirmed.signature !== preview.signature) {
+                    console.error('The source data changed. Review the refreshed preview before copying.');
+                    continue;
+                }
+                copyPlan(confirmed.plan);
                 console.log('Copy complete. Set fnosLegacyOwnerUid manually if needed, then start SillyTavern in App Center.');
                 return;
             }

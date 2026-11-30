@@ -1,0 +1,317 @@
+--- a/server.js
++++ b/server.js
+@@ -1,6 +1,7 @@
+ #!/usr/bin/env node
+ import { CommandLineParser } from './src/command-line.js';
+ import { serverDirectory } from './src/server-directory.js';
++import { startFnosSetup } from './fnos-setup.mjs';
+
+ console.log(`Node version: ${process.version}. Running in ${process.env.NODE_ENV} environment. Server directory: ${serverDirectory}`);
+
+@@ -11,7 +12,10 @@
+ process.chdir(serverDirectory);
+
+ try {
+-    await import('./src/server-main.js');
++    const loadUpstream = async () => (await import('./src/server-main.js')).serverStartup;
++    if (!await startFnosSetup(cliArgs.dataRoot, process.env.SILLYTAVERN_FNOS_SOCKET, loadUpstream)) {
++        await loadUpstream();
++    }
+ } catch (error) {
+     console.error('A critical error has occurred while starting the server:', error);
+ }
+--- a/src/server-main.js
++++ b/src/server-main.js
+@@ -22,6 +22,7 @@
+ import './fetch-patch.js';
+ import { serverDirectory } from './server-directory.js';
+ import { bindGatewaySession, gatewayPrefix, listenGateway } from '../fnos-gateway.mjs';
++import { setupGatewayActive } from '../fnos-setup.mjs';
+
+ import { serverEvents, EVENT_NAMES } from './server-events.js';
+ import { loadPlugins } from './plugin-loader.js';
+@@ -481,7 +482,7 @@
+ }
+
+ // User storage module needs to be initialized before starting the server
+-initUserStorage(globalThis.DATA_ROOT)
++export const serverStartup = initUserStorage(globalThis.DATA_ROOT)
+     .then(setDnsResolutionOrder)
+     .then(ensurePublicDirectoriesExist)
+     .then(migrateUserData)
+@@ -492,11 +493,12 @@
+     .then(apply404Middleware)
+     .then(async () => {
+         if (gatewaySocket) {
+-            await listenGateway(app, gatewaySocket);
++            if (!setupGatewayActive) await listenGateway(app, gatewaySocket);
+             console.log('SillyTavern gateway route:', gatewayPrefix + '/');
+             setupLogLevel();
+             serverEvents.emit(EVENT_NAMES.SERVER_STARTED, { url: gatewayPrefix + '/' });
+         } else {
+             await postSetupTasks(await new ServerStartup(app, cliArgs).start());
+         }
+-    });
++        return app;
++    });
+--- a/src/constants.js
++++ b/src/constants.js
+@@ -13,6 +13,7 @@
+     },
+ };
+
++export const USER_KEY_PREFIX = 'user:';
+ export const SETTINGS_FILE = 'settings.json';
+
+ /**
+--- a/src/users.js
++++ b/src/users.js
+@@ -17,15 +17,16 @@
+ import ipMatching from 'ip-matching';
+
+-import { USER_DIRECTORY_TEMPLATE, DEFAULT_USER, PUBLIC_DIRECTORIES, SETTINGS_FILE, UPLOADS_DIRECTORY } from './constants.js';
++import { USER_DIRECTORY_TEMPLATE, DEFAULT_USER, PUBLIC_DIRECTORIES, SETTINGS_FILE, UPLOADS_DIRECTORY, USER_KEY_PREFIX as KEY_PREFIX } from './constants.js';
+ import { getConfigValue, color, delay, generateTimestamp, invalidateFirefoxCache, isPathUnderParent, setPermissionsSync } from './util.js';
+ import { allowKeysExposure, readSecret, writeSecret, SECRETS_FILE } from './endpoints/secrets.js';
+ import { checkForNewContent, getContentOfType } from './endpoints/content-manager.js';
+ import { gatewayPrefix } from '../fnos-gateway.mjs';
++import { importedOwnerFile } from '../fnos-import.mjs';
+ import { serverDirectory } from './server-directory.js';
+ import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
+ import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
+
+-export const KEY_PREFIX = 'user:';
++export { KEY_PREFIX };
+ const AVATAR_PREFIX = 'avatar:';
+ const ENABLE_ACCOUNTS = getConfigValue('enableUserAccounts', false, 'boolean');
+ const AUTHELIA_AUTH = getConfigValue('sso.autheliaAuth', false, 'boolean');
+@@ -580,7 +581,14 @@
+     if (fnosProvisioning.has(identity.uid)) return fnosProvisioning.get(identity.uid);
+     const pending = (async () => {
+         const defaultUser = await storage.getItem(toKey(DEFAULT_USER.handle));
+-        const configuredOwner = String(getConfigValue('fnosLegacyOwnerUid', '') ?? '');
++        let configuredOwner = String(getConfigValue('fnosLegacyOwnerUid', '') ?? '');
++        if (!configuredOwner && identity.isAdmin && !defaultUser?.fnosUid) {
++            try {
++                configuredOwner = fs.readFileSync(path.join(globalThis.DATA_ROOT, importedOwnerFile), 'utf8');
++            } catch (error) {
++                if (error.code !== 'ENOENT') throw error;
++            }
++        }
+         const bound = defaultUser?.fnosUid === identity.uid;
+         const handle = 'fnos-uid-' + identity.uid;
+         const saved = await storage.getItem(toKey(handle));
+--- a/public/login.html
++++ b/public/login.html
+@@ -59,6 +59,26 @@
+                                 </span>
+                             </p>
+                             <button type="button" id="fnosLoginButton">Sign in with current NAS account</button>
++                            <div id="nasImportWizard" hidden>
++                                <button type="button" id="nasImportOpen" class="menu_button" aria-controls="nasImportPanel">Import existing data</button>
++                                <section id="nasImportPanel" hidden>
++                                    <button type="button" id="nasImportChoose" class="menu_button">Choose the old instance directory</button>
++                                    <div id="nasImportRows"></div>
++                                    <p id="nasImportSummary" aria-live="polite"></p>
++                                    <p id="nasImportStatus" role="status"></p>
++                                    <div class="nas-import-actions">
++                                        <button type="button" id="nasImportSubmit" class="menu_button" disabled>Copy and sign in</button>
++                                        <button type="button" id="nasImportRetry" class="menu_button" hidden>Retry preview</button>
++                                        <button type="button" id="nasImportClose" class="menu_button">Close</button>
++                                    </div>
++                                </section>
++                                <dialog id="nasImportPicker">
++                                    <div class="nas-import-picker-header">
++                                        <button type="button" id="nasImportPickerClose" class="menu_button" aria-label="Close" autofocus>×</button>
++                                    </div>
++                                    <p id="nasImportPickerLoading" role="status" hidden></p>
++                                </dialog>
++                            </div>
+                         </section>
+                         <h3 id="normalLoginPrompt">
+                             Select an Account
+--- a/public/scripts/login.js
++++ b/public/scripts/login.js
+@@ -1,5 +1,6 @@
+ import { initAccessibility } from './a11y.js';
+ import { getNasLoginError, getNasLoginLanguage, nasLoginCopy } from './nas-login-i18n.js';
++import { configureNasImport } from './nas-import.js';
+
+ /**
+  * CRSF token for requests.
+@@ -7,6 +8,7 @@
+ let csrfToken = '';
+ let discreetLogin = false;
+ let loginCopy = nasLoginCopy.en;
++let renderImportLanguage;
+ const LOGIN_LANGUAGE_STORAGE_KEY = 'sillytavern.fnos.loginLanguage';
+
+ /**
+@@ -291,27 +293,45 @@
+     }
+     document.body.classList.add('fnos-login');
+     $('#fnosLoginBlock').prop('hidden', false);
++    async function signIn() {
++        let result = await fetch('/api/users/fnos-login', {
++            method: 'POST',
++            headers: { 'X-CSRF-Token': csrfToken },
++        });
++        if (identity.setup && (result.status === 403 || result.headers.get('X-SillyTavern-Setup') === 'complete')) {
++            csrfToken = await getCsrfToken();
++            result = await fetch('/api/users/fnos-login', {
++                method: 'POST',
++                headers: { 'X-CSRF-Token': csrfToken },
++            });
++        }
++        if (!result.ok) return false;
++        redirectToHome();
++        return true;
++    }
+     $('#fnosLoginButton').on('click', async function () {
+         this.disabled = true;
+         try {
+-            const result = await fetch('/api/users/fnos-login', {
+-                method: 'POST',
+-                headers: { 'X-CSRF-Token': csrfToken },
+-            });
+-            if (!result.ok) return displayError(loginCopy.error);
+-            redirectToHome();
++            if (!await signIn()) displayError(loginCopy.error);
+         } catch {
+             displayError(loginCopy.error);
+         } finally {
+             this.disabled = false;
+         }
+     });
++    if (identity.canImport) {
++        renderImportLanguage = configureNasImport(() => csrfToken, async () => {
++            csrfToken = await getCsrfToken();
++            return signIn();
++        });
++    }
+     return identity;
+ }
+
+ function applyLoginLanguage(language, identity) {
+     loginCopy = nasLoginCopy[language];
+     document.documentElement.lang = language;
++    renderImportLanguage?.(language);
+     $('#loginLanguageLabel').text(loginCopy.language);
+     $('#loginLanguageSelect option[value=""]').text(loginCopy.browserDefault);
+     $('#normalLoginPrompt').text(loginCopy.selectAccount);
+--- a/public/css/login.css
++++ b/public/css/login.css
+@@ -164,3 +164,113 @@
+ body.login.fnos-login :is(#normalLoginPrompt, #discreetLoginPrompt) {
+     margin: 0;
+ }
++
++body.login #nasImportWizard {
++    width: 100%;
++    min-width: 0;
++    text-align: center;
++}
++
++body.login :is(#nasImportOpen, #nasImportChoose) {
++    box-sizing: border-box;
++    width: 100%;
++    min-height: 44px;
++    margin: 0;
++    padding: 8px 12px;
++    font: inherit;
++    line-height: 1.35;
++    white-space: normal;
++}
++
++body.login #nasImportPanel {
++    padding: 12px;
++    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 22%, transparent);
++    border-radius: 12px;
++    text-align: start;
++    overflow-wrap: anywhere;
++}
++
++body.login #nasImportPanel p {
++    margin: 6px 0;
++}
++
++body.login #nasImportPanel p:empty {
++    display: none;
++}
++
++body.login #nasImportRows fieldset {
++    min-width: 0;
++    margin: 10px 0;
++    padding: 8px;
++    border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 22%, transparent);
++    border-radius: 8px;
++}
++
++body.login #nasImportRows button,
++body.login .nas-import-actions button {
++    display: inline-flex;
++    width: auto;
++    margin: 4px;
++    white-space: normal;
++}
++
++body.login #nasImportWizard [hidden] {
++    display: none;
++}
++
++body.login #nasImportPicker[open] {
++    position: fixed;
++    inset: 0;
++    box-sizing: border-box;
++    display: flex;
++    flex-direction: column;
++    width: min(750px, calc(100vw - 24px));
++    height: min(690px, calc(100dvh - 24px));
++    max-width: none;
++    max-height: none;
++    margin: auto;
++    padding: 0;
++    overflow: hidden;
++    color: var(--SmartThemeBodyColor);
++    background: var(--SmartThemeBlurTintColor);
++    border: 1px solid var(--SmartThemeBorderColor);
++    border-radius: 12px;
++}
++
++body.login #nasImportPicker::backdrop {
++    background: rgb(0 0 0 / 65%);
++}
++
++body.login .nas-import-picker-header {
++    display: flex;
++    justify-content: flex-end;
++    flex: none;
++    padding-inline: 6px;
++}
++
++body.login #nasImportPickerClose {
++    box-sizing: border-box;
++    width: 44px;
++    height: 44px;
++    margin: 0;
++    padding: 0;
++    border: 0;
++    font: inherit;
++    font-size: 1.5rem;
++    line-height: 1;
++}
++
++body.login #nasImportPickerLoading:not([hidden]) {
++    display: grid;
++    flex: 1;
++    place-items: center;
++    margin: 0;
++    padding: 12px;
++}
++
++body.login #nasImportPicker iframe {
++    flex: 1;
++    width: 100%;
++    min-height: 0;
++    border: 0;
++}
