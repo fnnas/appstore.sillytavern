@@ -1,8 +1,23 @@
 import { chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 export const gatewayPrefix = '/app/sillytavern';
+export const packagedAssetCache = 'private, max-age=300, must-revalidate';
+const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
+
+export const packagedStaticOptions = {
+    setHeaders(res, file) {
+        const asset = relative(publicDir, file).split(sep).join('/');
+        if (asset === 'css/user.css' || asset.startsWith('scripts/extensions/third-party/')) return;
+        if (/^(?:css|img|lib|locales|scripts|sounds|webfonts)\//.test(asset)
+            || /^(?:favicon\.ico|manifest\.json|script\.js|style\.css|st(?:-launcher)?\.ico)$/.test(asset)) {
+            res.setHeader('Cache-Control', packagedAssetCache);
+        }
+    },
+};
 
 // Trust these headers only on the gateway socket. This is the NAS account ID.
 export function getGatewayIdentity(request) {
@@ -18,6 +33,8 @@ export async function listenGateway(upstream, socketPath) {
 
     // Trust identity headers only on the private Unix socket.
     routes.use((req, res, next) => {
+        // Only the handlers that actually serve packaged assets opt into caching.
+        res.set('Cache-Control', 'private, no-store');
         req.fnosIdentity = getGatewayIdentity(req);
         if (!req.fnosIdentity) {
             return res.sendStatus(403);
@@ -27,10 +44,12 @@ export async function listenGateway(upstream, socketPath) {
 
     routes.get('/_fnos_health', (_req, res) => res.sendStatus(204));
     routes.use((req, res, next) => {
-        if (/^\/(?:api|assets|backgrounds|characters|scripts\/extensions\/third-party|user|User%20Avatars)(?:\/|$)/i.test(req.path)
-            || req.path === '/thumbnail' || req.path === '/csrf-token') {
-            res.set('Cache-Control', 'private, no-store');
-        }
+        const writeHead = res.writeHead;
+        res.writeHead = function (...args) {
+            // Express session middleware may set cookies just before the headers are sent.
+            if (this.getHeader('Cache-Control') === packagedAssetCache) this.removeHeader('Set-Cookie');
+            return writeHead.apply(this, args);
+        };
         const setHeader = res.setHeader;
         res.setHeader = function (name, value) {
             const header = name.toLowerCase();

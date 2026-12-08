@@ -1,0 +1,45 @@
+--- a/src/server-main.js
++++ b/src/server-main.js
+@@ -21,7 +21,7 @@
+ // local library imports
+ import './fetch-patch.js';
+ import { serverDirectory } from './server-directory.js';
+-import { bindGatewaySession, gatewayPrefix, listenGateway } from '../fnos-gateway.mjs';
++import { bindGatewaySession, gatewayPrefix, listenGateway, packagedStaticOptions } from '../fnos-gateway.mjs';
+ import { setupGatewayActive } from '../fnos-setup.mjs';
+
+ import { serverEvents, EVENT_NAMES } from './server-events.js';
+@@ -244,7 +244,7 @@
+ const webpackMiddleware = getWebpackServeMiddleware();
+ app.use(webpackMiddleware);
+ app.use(userCssMiddleware);
+-app.use(express.static(path.join(serverDirectory, 'public'), {}));
++app.use(express.static(path.join(serverDirectory, 'public'), gatewaySocket ? packagedStaticOptions : {}));
+
+ // Public API
+ app.use('/api/users', usersPublicRouter);
+--- a/src/middleware/webpack-serve.js
++++ b/src/middleware/webpack-serve.js
+@@ -1,8 +1,10 @@
+ import path from 'node:path';
+ import webpack from 'webpack';
+ import getPublicLibConfig from '../../webpack.config.js';
++import { packagedAssetCache } from '../../fnos-gateway.mjs';
+
+ export default function getWebpackServeMiddleware() {
++    const gateway = Boolean(process.env.SILLYTAVERN_FNOS_SOCKET);
+     /**
+      * A very spartan recreation of webpack-dev-middleware.
+      * @param {import('express').Request} req Request object.
+@@ -16,8 +18,9 @@
+         const outputFile = publicLibConfig.output?.filename;
+         const parsedPath = path.parse(req.path);
+
+-        if (req.method === 'GET' && parsedPath.dir === '/' && parsedPath.base === outputFile) {
+-            return res.sendFile(outputFile, { root: outputPath });
++        if ((req.method === 'GET' || (gateway && req.method === 'HEAD')) && parsedPath.dir === '/' && parsedPath.base === outputFile) {
++            const headers = gateway ? { 'Cache-Control': packagedAssetCache } : undefined;
++            return res.sendFile(outputFile, { root: outputPath, headers });
+         }
+
+         next();

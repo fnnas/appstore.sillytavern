@@ -43,6 +43,7 @@ patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gatewa
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-media.patch"
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-accounts.patch"
 patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-import.patch"
+patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/browser-cache.patch"
 node "$repo_dir/scripts/check-login-locales.mjs" "$upstream/src/endpoints/users-public.js"
 
 cp -a -- "$repo_dir/package/." "$stage/"

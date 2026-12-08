@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import compression from 'compression';
 import cookieSession from 'cookie-session';
 import express from 'express';
-import { bindGatewaySession, gatewayPrefix, listenGateway } from './fnos-gateway.mjs';
+import { bindGatewaySession, gatewayPrefix, listenGateway, packagedStaticOptions } from './fnos-gateway.mjs';
 import { createImporter, emptyDestination, ImportError } from './fnos-import.mjs';
 
 export let setupGatewayActive = false;
@@ -46,7 +46,6 @@ export async function startFnosSetup(destination, socket, loadUpstream) {
 
     setup.use(compression());
     setup.use((_req, res, next) => {
-        res.set('Cache-Control', 'private, no-store');
         res.set('Referrer-Policy', 'no-referrer');
         res.set('X-Content-Type-Options', 'nosniff');
         next();
@@ -125,7 +124,7 @@ export async function startFnosSetup(destination, socket, loadUpstream) {
     setup.get('/import-picker-return', (_req, res) => res.type('html').send('<!doctype html>'));
     setup.get(['/', '/login', '/login.html', '/index.html'], (_req, res) => res.sendFile(loginFile));
     // Only serve immutable package assets while first-run setup is active.
-    setup.use(express.static(publicDir, { index: false, redirect: false }));
+    setup.use(express.static(publicDir, { ...packagedStaticOptions, index: false, redirect: false }));
     setup.use((_req, res) => res.sendStatus(404));
     setup.use((error, _req, res, _next) => {
         const code = error instanceof ImportError ? error.code : 'unreadable';
