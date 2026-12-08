@@ -38,12 +38,9 @@ app_dir="$runtime/sillytavern"
 mkdir -p -- "$upstream" "$stage/wizard" "$app_dir" "$runtime/ui/images"
 tar -xzf "$archive" --strip-components=1 --no-same-owner -C "$upstream"
 [[ $(node -p 'require(process.argv[1]).version' "$upstream/package.json") == "$target_version" ]]
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/persistent-state.patch"
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway.patch"
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-media.patch"
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-accounts.patch"
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/gateway-import.patch"
-patch --batch --forward --fuzz=0 -d "$upstream" -p1 -i "$repo_dir/patches/browser-cache.patch"
+for name in persistent-state gateway gateway-media gateway-accounts gateway-import browser-cache frontend-build; do
+    patch --batch --forward --fuzz=0 --no-backup-if-mismatch -d "$upstream" -p1 -i "$repo_dir/patches/$name.patch"
+done
 node "$repo_dir/scripts/check-login-locales.mjs" "$upstream/src/endpoints/users-public.js"
 
 cp -a -- "$repo_dir/package/." "$stage/"
@@ -71,9 +68,10 @@ chmod 755 "$app_dir/tools/migrate-data.sh"
 (
     cd "$app_dir"
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-    cp -- "$repo_dir/scripts/gateway-assets.mjs" .
+    cp -- "$repo_dir/scripts/"{gateway-assets.mjs,build-runtime.mjs} .
     node gateway-assets.mjs
-    rm -- gateway-assets.mjs
+    node build-runtime.mjs "$build_dir/sourcemaps"
+    rm -- gateway-assets.mjs build-runtime.mjs
 )
 # platform=all requires an architecture-independent payload. Reject native binaries
 # and platform-specific installed npm dependencies if a later update adds them.
@@ -103,10 +101,15 @@ app_checksum=$(md5sum "$stage/app.tgz")
 printf 'checksum=%s\n' "${app_checksum%% *}" >> "$stage/manifest"
 
 output_name="appstore.sillytavern.$this_pack_manifest_version.all.fpk"
+maps_name="appstore.sillytavern.$this_pack_manifest_version.sourcemaps.tar.gz"
 # The outer tar contains the metadata and app.tgz at its root, matching fnpack.
 tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$build_dir/$output_name" -C "$stage" \
     app.tgz cmd config ICON.PNG ICON_256.PNG manifest wizard i18n
 mv -- "$build_dir/$output_name" "$dist_dir/$output_name"
 cd "$dist_dir"
 sha256sum "$output_name" > "$output_name.sha256"
-printf 'Built %s/%s\n' "$dist_dir" "$output_name"
+cp -- "$output_name.sha256" "$build_dir/sourcemaps/"
+tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$build_dir/$maps_name" -C "$build_dir/sourcemaps" .
+mv -- "$build_dir/$maps_name" "$dist_dir/$maps_name"
+sha256sum "$maps_name" > "$maps_name.sha256"
+printf 'Built %s/%s\n' "$dist_dir" "$output_name" "$dist_dir" "$maps_name"

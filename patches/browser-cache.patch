@@ -18,28 +18,3 @@
 
  // Public API
  app.use('/api/users', usersPublicRouter);
---- a/src/middleware/webpack-serve.js
-+++ b/src/middleware/webpack-serve.js
-@@ -1,8 +1,10 @@
- import path from 'node:path';
- import webpack from 'webpack';
- import getPublicLibConfig from '../../webpack.config.js';
-+import { packagedAssetCache } from '../../fnos-gateway.mjs';
-
- export default function getWebpackServeMiddleware() {
-+    const gateway = Boolean(process.env.SILLYTAVERN_FNOS_SOCKET);
-     /**
-      * A very spartan recreation of webpack-dev-middleware.
-      * @param {import('express').Request} req Request object.
-@@ -16,8 +18,9 @@
-         const outputFile = publicLibConfig.output?.filename;
-         const parsedPath = path.parse(req.path);
-
--        if (req.method === 'GET' && parsedPath.dir === '/' && parsedPath.base === outputFile) {
--            return res.sendFile(outputFile, { root: outputPath });
-+        if ((req.method === 'GET' || (gateway && req.method === 'HEAD')) && parsedPath.dir === '/' && parsedPath.base === outputFile) {
-+            const headers = gateway ? { 'Cache-Control': packagedAssetCache } : undefined;
-+            return res.sendFile(outputFile, { root: outputPath, headers });
-         }
-
-         next();

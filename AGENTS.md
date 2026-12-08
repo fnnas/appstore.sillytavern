@@ -40,7 +40,9 @@ bash scripts/build.sh
 
 沿用现有的 tar 打包流程。构建会验证源码哈希、以零模糊度应用补丁、
 检查包文案与登录提示、安装锁定的生产依赖，并检查通用包是否含有架构专用依赖或原生二进制。
-输出为 `dist/appstore.sillytavern.<包版本>.all.fpk` 和对应的 `.sha256` 文件。
+输出为 `dist/appstore.sillytavern.<包版本>.all.fpk`、
+`dist/appstore.sillytavern.<包版本>.sourcemaps.tar.gz` 和各自的 `.sha256` 文件。
+前端和服务端脚本在构建阶段压缩，source map 由发布流程作为独立附件上传。
 GitHub Actions 也调用同一脚本。
 
 修改打包内容后可核对 FPK 的 SHA-256、内部 `app.tgz` 的 MD5、清单字段和脚本权限。

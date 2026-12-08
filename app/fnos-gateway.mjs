@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 export const gatewayPrefix = '/app/sillytavern';
-export const packagedAssetCache = 'private, max-age=300, must-revalidate';
+const packagedAssetCache = 'private, max-age=300, must-revalidate';
 const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
 
 export const packagedStaticOptions = {
@@ -13,7 +13,7 @@ export const packagedStaticOptions = {
         const asset = relative(publicDir, file).split(sep).join('/');
         if (asset === 'css/user.css' || asset.startsWith('scripts/extensions/third-party/')) return;
         if (/^(?:css|img|lib|locales|scripts|sounds|webfonts)\//.test(asset)
-            || /^(?:favicon\.ico|manifest\.json|script\.js|style\.css|st(?:-launcher)?\.ico)$/.test(asset)) {
+            || /^(?:favicon\.ico|lib\.js|manifest\.json|script\.js|style\.css|st(?:-launcher)?\.ico)$/.test(asset)) {
             res.setHeader('Cache-Control', packagedAssetCache);
         }
     },

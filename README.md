@@ -145,18 +145,22 @@ bash scripts/build.sh
 ```
 
 `versions.env` 记录上游发行版、包版本和源码压缩包的 SHA-256。
-构建脚本会校验源码压缩包、应用适配补丁、从锁文件安装生产依赖并转换前端路径，
-最后生成 FPK 及 SHA-256 文件。首次构建需要访问 GitHub 和 npm 仓库。
+构建脚本会校验源码压缩包、应用适配补丁、从锁文件安装生产依赖并转换前端路径。
+前端和服务端 JavaScript 在打包时压缩，前端库也在此时编译。
+构建输出包括 FPK、独立的 `*.sourcemaps.tar.gz` 及各自的 SHA-256 文件。
+首次构建需要访问 GitHub 和 npm 仓库。
 
-应用包预装 npm 依赖，首次启动时在数据目录生成前端编译缓存。
+Source map 压缩包包含配套 FPK 的 SHA-256。
+前端 map 的路径与浏览器访问的静态脚本对应，可在浏览器开发者工具中手动加载。
+服务端 map 在 `server/` 下，路径与 FPK 内 `sillytavern/` 下的运行脚本对应。
 
 ### GitHub Actions
 
 手动运行 **Build SillyTavern for fnOS** 工作流后，
-可从 `sillytavern-fnos` 构建产物下载 FPK 和校验文件。
+可从 `sillytavern-fnos` 构建产物下载 FPK、source map 压缩包和校验文件。
 
 勾选默认关闭的 `make_release` 会以 `versions.env` 中的包版本创建 GitHub 预发行版，
-并上传这两个文件。
+并上传 FPK、source map 压缩包和各自的校验文件。
 
 发布说明按提交顺序列出从上一次可追溯的已发布 Release 到本次构建的提交标题和正文。
 此前发布的预发行版也可作为起点。首次发布使用本次构建可追溯的全部提交。

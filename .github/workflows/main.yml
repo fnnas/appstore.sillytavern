@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       make_release:
-        description: Create a GitHub prerelease and upload the FPK
+        description: Create a GitHub prerelease and upload the FPK and source maps
         type: boolean
         required: true
         default: false
@@ -29,6 +29,7 @@ jobs:
     outputs:
       package_version: ${{ steps.versions.outputs.package_version }}
       package_filename: ${{ steps.versions.outputs.package_filename }}
+      source_maps_filename: ${{ steps.versions.outputs.source_maps_filename }}
     env:
       npm_config_cache: ${{ github.workspace }}/tmp/npm-cache
     steps:
@@ -45,6 +46,7 @@ jobs:
             printf 'source_cache_filename=SillyTavern-%s-%s.tar.gz\n' "$target_version" "$source_sha256"
             printf 'package_version=%s\n' "$this_pack_manifest_version"
             printf 'package_filename=appstore.sillytavern.%s.all.fpk\n' "$this_pack_manifest_version"
+            printf 'source_maps_filename=appstore.sillytavern.%s.sourcemaps.tar.gz\n' "$this_pack_manifest_version"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
@@ -129,13 +131,15 @@ jobs:
           archive: false
           if-no-files-found: error
 
-      - name: Upload FPK and checksum
+      - name: Upload FPK, source maps and checksums
         uses: actions/upload-artifact@v4
         with:
           name: sillytavern-fnos
           path: |
             dist/${{ steps.versions.outputs.package_filename }}
             dist/${{ steps.versions.outputs.package_filename }}.sha256
+            dist/${{ steps.versions.outputs.source_maps_filename }}
+            dist/${{ steps.versions.outputs.source_maps_filename }}.sha256
           if-no-files-found: error
 
   release:
@@ -172,7 +176,7 @@ jobs:
           git log --reverse --topo-order --format='## %s%n%+b' "$range" \
             > "$RUNNER_TEMP/sillytavern-release-notes.md"
 
-      - name: Download FPK and checksum
+      - name: Download FPK, source maps and checksums
         uses: actions/download-artifact@v4
         with:
           name: sillytavern-fnos
@@ -185,9 +189,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PACKAGE_VERSION: ${{ needs.package.outputs.package_version }}
           PACKAGE_FILENAME: ${{ needs.package.outputs.package_filename }}
+          SOURCE_MAPS_FILENAME: ${{ needs.package.outputs.source_maps_filename }}
         run: |
-          sha256sum --check "$PACKAGE_FILENAME.sha256"
+          sha256sum --check "$PACKAGE_FILENAME.sha256" "$SOURCE_MAPS_FILENAME.sha256"
+          tar -xOzf "$SOURCE_MAPS_FILENAME" "./$PACKAGE_FILENAME.sha256" | cmp -s "$PACKAGE_FILENAME.sha256" -
           gh release create "$PACKAGE_VERSION" "$PACKAGE_FILENAME" "$PACKAGE_FILENAME.sha256" \
+            "$SOURCE_MAPS_FILENAME" "$SOURCE_MAPS_FILENAME.sha256" \
             --target "$GITHUB_SHA" --prerelease \
             --title "SillyTavern ${PACKAGE_VERSION}" \
             --notes-file "$RUNNER_TEMP/sillytavern-release-notes.md"
