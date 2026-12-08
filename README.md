@@ -150,17 +150,28 @@ bash scripts/build.sh
 构建输出包括 FPK、独立的 `*.sourcemaps.tar.gz` 及各自的 SHA-256 文件。
 首次构建需要访问 GitHub 和 npm 仓库。
 
-Source map 压缩包包含配套 FPK 的 SHA-256。
+Source map 压缩包包含配套未签名 FPK 的 SHA-256。
 前端 map 的路径与浏览器访问的静态脚本对应，可在浏览器开发者工具中手动加载。
 服务端 map 在 `server/` 下，路径与 FPK 内 `sillytavern/` 下的运行脚本对应。
 
 ### GitHub Actions
 
-手动运行 **Build SillyTavern for fnOS** 工作流后，
-可从 `sillytavern-fnos` 构建产物下载 FPK、source map 压缩包和校验文件。
+手动运行 **Build SillyTavern for fnOS and Fygo OS** 工作流后，
+可从 `sillytavern-package-unsigned` 下载未签名 FPK、source map 压缩包及各自的 SHA-256 校验文件。
 
-勾选默认关闭的 `make_release` 会以 `versions.env` 中的包版本创建 GitHub 预发行版，
-并上传 FPK、source map 压缩包和各自的校验文件。
+签名选项默认关闭。两套密钥和证书使用各自的 [GitHub Actions Secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)，值为 PEM 内容。
+
+| 工作流选项 | Actions Secrets | 签名产物 |
+| --- | --- | --- |
+| `sign_package` | `FPK_SIGNING_KEY`、`FPK_SIGNING_CERT` | `*.all.fnos.fpk` |
+| `sign_fygo` | `FYGO_FPK_SIGNING_KEY`、`FYGO_FPK_SIGNING_CERT` | `*.all.fygo.fpk` |
+
+工作流从同一份未签名 FPK 生成各平台的签名包并验签，每份签名包都有自己的 SHA-256 文件。
+Source map 对应三种 FPK 中相同的应用载荷。
+
+勾选 `make_release` 会生成飞牛签名包，并以 `versions.env` 中的包版本创建 GitHub 预发行版。
+预发行版附带未签名包、飞牛签名包、source map 压缩包及各自的校验文件。
+同时勾选 `sign_fygo` 时，也会附带 Fygo OS 签名包及其校验文件。
 
 发布说明按提交顺序列出从上一次可追溯的已发布 Release 到本次构建的提交标题和正文。
 此前发布的预发行版也可作为起点。首次发布使用本次构建可追溯的全部提交。

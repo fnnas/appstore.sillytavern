@@ -1,11 +1,19 @@
-name: Build SillyTavern for fnOS
+name: Build SillyTavern for fnOS and Fygo OS
 run-name: SillyTavern package from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
+      sign_package:
+        description: Build the fnOS-signed FPK
+        type: boolean
+        default: false
+      sign_fygo:
+        description: Build the Fygo OS-signed FPK with its own credentials
+        type: boolean
+        default: false
       make_release:
-        description: Create a GitHub prerelease and upload the FPK and source maps
+        description: Create a GitHub prerelease with the fnOS signature and source maps
         type: boolean
         required: true
         default: false
@@ -46,6 +54,7 @@ jobs:
             printf 'source_cache_filename=SillyTavern-%s-%s.tar.gz\n' "$target_version" "$source_sha256"
             printf 'package_version=%s\n' "$this_pack_manifest_version"
             printf 'package_filename=appstore.sillytavern.%s.all.fpk\n' "$this_pack_manifest_version"
+            printf 'package_stem=appstore.sillytavern.%s.all\n' "$this_pack_manifest_version"
             printf 'source_maps_filename=appstore.sillytavern.%s.sourcemaps.tar.gz\n' "$this_pack_manifest_version"
           } >> "$GITHUB_OUTPUT"
 
@@ -131,15 +140,63 @@ jobs:
           archive: false
           if-no-files-found: error
 
-      - name: Upload FPK, source maps and checksums
+      - name: Upload unsigned FPK, source maps and checksums
         uses: actions/upload-artifact@v4
         with:
-          name: sillytavern-fnos
+          name: sillytavern-package-unsigned
           path: |
             dist/${{ steps.versions.outputs.package_filename }}
             dist/${{ steps.versions.outputs.package_filename }}.sha256
             dist/${{ steps.versions.outputs.source_maps_filename }}
             dist/${{ steps.versions.outputs.source_maps_filename }}.sha256
+          if-no-files-found: error
+
+      - name: Set up Python for FPK signing
+        if: ${{ inputs.sign_package || inputs.sign_fygo || inputs.make_release }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install and test FPK signing
+        if: ${{ inputs.sign_package || inputs.sign_fygo || inputs.make_release }}
+        run: |
+          python -m pip install 'cryptography>=42'
+          python -B -m unittest discover -s test -p 'test_sign_fpk.py'
+
+      - name: Sign and verify fnOS FPK
+        if: ${{ inputs.sign_package || inputs.make_release }}
+        env:
+          PACKAGE_FILENAME: ${{ steps.versions.outputs.package_filename }}
+          FPK_SIGNING_KEY: ${{ secrets.FPK_SIGNING_KEY }}
+          FPK_SIGNING_CERT: ${{ secrets.FPK_SIGNING_CERT }}
+        run: python -B -m scripts.sign_fpk fnOS "dist/$PACKAGE_FILENAME"
+
+      - name: Upload fnOS FPK and checksum
+        if: ${{ inputs.sign_package || inputs.make_release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sillytavern-package-fnos
+          path: |
+            dist/${{ steps.versions.outputs.package_stem }}.fnos.fpk
+            dist/${{ steps.versions.outputs.package_stem }}.fnos.fpk.sha256
+          if-no-files-found: error
+
+      - name: Sign and verify Fygo OS FPK
+        if: ${{ inputs.sign_fygo }}
+        env:
+          PACKAGE_FILENAME: ${{ steps.versions.outputs.package_filename }}
+          FYGO_FPK_SIGNING_KEY: ${{ secrets.FYGO_FPK_SIGNING_KEY }}
+          FYGO_FPK_SIGNING_CERT: ${{ secrets.FYGO_FPK_SIGNING_CERT }}
+        run: python -B -m scripts.sign_fpk FygoOS "dist/$PACKAGE_FILENAME"
+
+      - name: Upload Fygo OS FPK and checksum
+        if: ${{ inputs.sign_fygo }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sillytavern-package-fygo
+          path: |
+            dist/${{ steps.versions.outputs.package_stem }}.fygo.fpk
+            dist/${{ steps.versions.outputs.package_stem }}.fygo.fpk.sha256
           if-no-files-found: error
 
   release:
@@ -176,10 +233,11 @@ jobs:
           git log --reverse --topo-order --format='## %s%n%+b' "$range" \
             > "$RUNNER_TEMP/sillytavern-release-notes.md"
 
-      - name: Download FPK, source maps and checksums
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: sillytavern-fnos
+          pattern: sillytavern-package-*
+          merge-multiple: true
           path: dist
 
       - name: Create prerelease
@@ -190,11 +248,21 @@ jobs:
           PACKAGE_VERSION: ${{ needs.package.outputs.package_version }}
           PACKAGE_FILENAME: ${{ needs.package.outputs.package_filename }}
           SOURCE_MAPS_FILENAME: ${{ needs.package.outputs.source_maps_filename }}
+          SIGN_FYGO: ${{ inputs.sign_fygo }}
         run: |
-          sha256sum --check "$PACKAGE_FILENAME.sha256" "$SOURCE_MAPS_FILENAME.sha256"
+          package_stem="${PACKAGE_FILENAME%.fpk}"
+          files=("$PACKAGE_FILENAME" "$package_stem.fnos.fpk" "$SOURCE_MAPS_FILENAME")
+          if [[ "$SIGN_FYGO" == true ]]; then
+            files+=("$package_stem.fygo.fpk")
+          fi
+          release_files=()
+          for file in "${files[@]}"; do
+            test -s "$file"
+            sha256sum --check --strict "$file.sha256"
+            release_files+=("$file" "$file.sha256")
+          done
           tar -xOzf "$SOURCE_MAPS_FILENAME" "./$PACKAGE_FILENAME.sha256" | cmp -s "$PACKAGE_FILENAME.sha256" -
-          gh release create "$PACKAGE_VERSION" "$PACKAGE_FILENAME" "$PACKAGE_FILENAME.sha256" \
-            "$SOURCE_MAPS_FILENAME" "$SOURCE_MAPS_FILENAME.sha256" \
+          gh release create "$PACKAGE_VERSION" "${release_files[@]}" \
             --target "$GITHUB_SHA" --prerelease \
             --title "SillyTavern ${PACKAGE_VERSION}" \
             --notes-file "$RUNNER_TEMP/sillytavern-release-notes.md"
